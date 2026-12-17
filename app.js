@@ -55,16 +55,167 @@ function loadPrefs(){ try{return JSON.parse(localStorage.getItem(PREF))||{};}cat
 function savePrefs(p){ try{localStorage.setItem(PREF,JSON.stringify(p));}catch(e){} }
 
 /* ---------- State ---------- */
-const prefs=Object.assign({spread:"ppf",reversals:true},loadPrefs());
+const prefs=Object.assign({spread:"ppf",reversals:true,music:true,voice:true},loadPrefs());
 let current=null;      // {id,date,question,spread,cards:[{id,rev}],notes}
 let dealing=false, activeIdx=-1, cardEls=[], labelEls=[];
+const MEM_KEY="mysticveil.guide.v1";
+function emptyMemory(){return {name:"",questions:[],readings:[]};}
+function loadMemory(){
+  try{
+    const raw=JSON.parse(localStorage.getItem(MEM_KEY)||"");
+    if(!raw||typeof raw!=="object") return emptyMemory();
+    const name=typeof raw.name==="string"?raw.name.slice(0,40):"";
+    const questions=Array.isArray(raw.questions)?raw.questions.filter(q=>q&&typeof q.q==="string").slice(0,8):[];
+    const readings=Array.isArray(raw.readings)?raw.readings.filter(r=>r&&typeof r.spread==="string"&&Array.isArray(r.cards)).slice(0,5):[];
+    return {name,questions,readings};
+  }catch(e){return emptyMemory();}
+}
+function saveMemory(){try{localStorage.setItem(MEM_KEY,JSON.stringify(memory));}catch(e){}}
+let memory=loadMemory();
+
+/* ---------- Ambient pad (Web Audio, no files) ---------- */
+const Ambient={ctx:null,master:null,_suspend:0,
+  ensure(){
+    const AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC) return null;
+    if(this.ctx) return this.ctx;
+    try{
+      const ctx=new AC();
+      const master=ctx.createGain(); master.gain.value=0; master.connect(ctx.destination);
+      const filter=ctx.createBiquadFilter(); filter.type="lowpass"; filter.frequency.value=620; filter.Q.value=0.45;
+      const tone=ctx.createGain(); tone.gain.value=0.82;
+      filter.connect(tone); tone.connect(master);
+      [146.83,174.61,220,261.63].forEach((freq,i)=>{
+        const osc=ctx.createOscillator(); osc.type="sine"; osc.frequency.value=freq;
+        const g=ctx.createGain(); g.gain.value=i===0?0.2:0.07;
+        osc.connect(g); g.connect(filter); osc.start();
+        const twin=ctx.createOscillator(); twin.type="sine"; twin.frequency.value=freq*1.004;
+        const g2=ctx.createGain(); g2.gain.value=0.045;
+        twin.connect(g2); g2.connect(filter); twin.start();
+      });
+      const lfo=ctx.createOscillator(); lfo.frequency.value=0.055;
+      const lg=ctx.createGain(); lg.gain.value=150;
+      lfo.connect(lg); lg.connect(filter.frequency); lfo.start();
+      const amp=ctx.createOscillator(); amp.frequency.value=0.08;
+      const ag=ctx.createGain(); ag.gain.value=0.1;
+      amp.connect(ag); ag.connect(tone.gain); amp.start();
+      this.ctx=ctx; this.master=master;
+      return ctx;
+    }catch(e){return null;}
+  },
+  fade(to,seconds){
+    if(!this.master||!this.ctx) return;
+    const p=this.master.gain, now=this.ctx.currentTime;
+    const from=Number.isFinite(p.value)?p.value:0;
+    p.cancelScheduledValues(now);
+    p.setValueAtTime(from, now);
+    p.linearRampToValueAtTime(to, now+seconds);
+  },
+  play(){
+    if(prefs.music===false) return;
+    const ctx=this.ensure(); if(!ctx) return;
+    clearTimeout(this._suspend);
+    let resumed;
+    try{resumed=ctx.resume();}catch(e){}
+    this.fade(0.04, 2.6);
+    const done=()=>updateMusicButton();
+    if(resumed&&resumed.then) resumed.then(done).catch(done); else done();
+  },
+  stop(){
+    if(!this.ctx){updateMusicButton();return;}
+    this.fade(0, 0.55);
+    clearTimeout(this._suspend);
+    const ctx=this.ctx;
+    this._suspend=setTimeout(()=>{
+      if(this.master&&this.master.gain.value<0.001) ctx.suspend().catch(()=>{});
+      updateMusicButton();
+    },700);
+    updateMusicButton();
+  }
+};
+function updateMusicButton(){
+  const b=$("#btnMusic"); if(!b) return;
+  const on=prefs.music!==false;
+  b.setAttribute("aria-pressed", on?"true":"false");
+  b.classList.toggle("off", !on);
+  b.setAttribute("aria-label", on?"Ambient music on":"Ambient music off");
+  const playing=!!(on&&Ambient.ctx&&Ambient.ctx.state==="running");
+  b.dataset.state=playing?"playing":(on?"on":"off");
+}
+function updateVoiceButton(){
+  const b=$("#btnVoice"); if(!b) return;
+  const on=prefs.voice!==false;
+  b.setAttribute("aria-pressed", on?"true":"false");
+  b.classList.toggle("off", !on);
+  b.setAttribute("aria-label", on?"Reader voice on":"Reader voice off");
+}
+
+/* ---------- Spoken reader ---------- */
+let chosenVoice=null, speakTimer=0, lastSpoken="", lastSpokenAt=0;
+function pickVoice(){
+  const synth=window.speechSynthesis; if(!synth||!synth.getVoices) return;
+  let voices=[]; try{voices=synth.getVoices()||[];}catch(e){return;}
+  const en=voices.filter(v=>/^en([-_]|$)/i.test(v.lang||""));
+  const rank=v=>{const n=(v.name||"").toLowerCase(); let s=0;
+    if(/natural|neural|premium/.test(n)) s+=5;
+    if(/female|samantha|serena|karen|moira|fiona|sonia|libby|google uk english female/.test(n)) s+=3;
+    if(/en[-_]gb/.test((v.lang||"").toLowerCase())) s+=2;
+    if(/compact|espeak/.test(n)) s-=2; return s;};
+  const pool=(en.length?en:voices).slice().sort((a,b)=>rank(b)-rank(a));
+  chosenVoice=pool[0]||null;
+}
+function initVoices(){
+  const synth=window.speechSynthesis; if(!synth) return;
+  pickVoice();
+  try{synth.addEventListener("voiceschanged", pickVoice);}catch(e){try{synth.onvoiceschanged=pickVoice;}catch(_){}}
+}
+function stopSpeech(){
+  clearTimeout(speakTimer); speakTimer=0;
+  try{if(window.speechSynthesis) window.speechSynthesis.cancel();}catch(e){}
+}
+function unlockSpeech(){
+  const synth=window.speechSynthesis; if(!synth||prefs.voice===false) return;
+  try{const u=new SpeechSynthesisUtterance(" "); u.volume=0.01; u.rate=1; u.pitch=1; synth.speak(u);}catch(e){}
+}
+function speakText(text, immediate){
+  const synth=window.speechSynthesis;
+  if(prefs.voice===false||!synth||!text) return;
+  const run=()=>{
+    if(prefs.voice===false||!window.speechSynthesis) return;
+    const now=Date.now();
+    if(text===lastSpoken&&now-lastSpokenAt<900) return;
+    lastSpoken=text; lastSpokenAt=now;
+    try{
+      const live=window.speechSynthesis;
+      if(live.speaking||live.pending) live.cancel();
+      const u=new SpeechSynthesisUtterance(text);
+      u.rate=0.88; u.pitch=0.88;
+      u.lang=(chosenVoice&&chosenVoice.lang)||"en-US";
+      if(chosenVoice) u.voice=chosenVoice;
+      live.speak(u);
+    }catch(e){}
+  };
+  clearTimeout(speakTimer);
+  if(immediate) run(); else speakTimer=setTimeout(run, 420);
+}
+function cardSpeechText(c){
+  const card=byId[c.id];
+  const bit=firstSentence(c.rev?card.reversed:card.upright);
+  return c.rev?`${card.name}, reversed. ${bit}`:`${card.name}. ${bit}`;
+}
 
 function toast(msg){const t=$("#toast"); if(!t) return; t.textContent=msg; t.classList.add("show"); clearTimeout(toast._t); toast._t=setTimeout(()=>t.classList.remove("show"),2400);}
 
 /* ---------- Views / routing ---------- */
 function show(view){
   document.querySelectorAll(".view").forEach(v=>v.classList.toggle("active",v.id==="view"+view));
+  const guide=$("#guide");
+  if(guide){
+    if(view==="Home") $("#viewHome").appendChild(guide);
+    else if(view==="Reading") $("#viewReading").appendChild(guide);
+  }
   closeSheet(); window.scrollTo({top:0,behavior:"instant"in window?"instant":"auto"});
+  if(view!=="Reading") Ambient.stop();
   if(view==="Journal") renderJournal();
   if(view==="Deck") renderDeck();
 }
@@ -97,6 +248,9 @@ function draw(n,rev){
 
 function beginReading(){
   if(dealing) return;
+  stopSpeech();
+  unlockSpeech();
+  if(prefs.music!==false) Ambient.play();
   const spread=prefs.spread;
   current={id:Date.now().toString(36)+rand(1e6).toString(36),date:new Date().toISOString(),
     question:$("#question").value.trim(),spread,cards:draw(COUNTS[spread],prefs.reversals),notes:"",reversals:prefs.reversals,saved:false};
@@ -126,7 +280,8 @@ function layoutTable(){
   cardEls.forEach((el,i)=>{
     const p=g.pts[i];
     Object.assign(el.style,{width:g.cw+"px",height:g.ch+"px",left:(p.x-g.cw/2)+"px",top:(p.y-g.ch/2)+"px"});
-    if(!el._animating) el.style.transform=p.rot?`rotate(${p.rot}deg)`:"";
+    const mover=el.querySelector(".mover");
+    if(mover&&!el._animating) mover.style.transform=p.rot?`rotate(${p.rot}deg)`:"";
     el.style.zIndex=s.pos[i].cross?5:2;
     const lb=labelEls[i]; if(lb){ lb.style.width=(g.cw*(s.pos[i+1]&&s.pos[i+1].cross?1.9:1.08))+"px"; lb.style.left=p.x+"px"; lb.style.top=(p.y+g.ch/2+2)+"px"; lb.style.fontSize=(g.cw<80?.6:.7)+"rem"; }
   });
@@ -137,9 +292,9 @@ function cardElement(c,i){
   const card=byId[c.id], el=document.createElement("div");
   el.className="tcard"+(c.rev?" reversed":""); el.setAttribute("role","button"); el.tabIndex=0;
   el.setAttribute("aria-label",`${SPREADS[current.spread].pos[i].name}: ${card.name}${c.rev?" reversed":""}`);
-  el.innerHTML=`<div class="inner"><div class="face back">${ART.back()}</div><div class="face front"><div class="rot">${ART.face(card)}</div></div></div>`;
-  el.addEventListener("click",()=>{ if(el.classList.contains("flipped")) showCard(i); });
-  el.addEventListener("keydown",e=>{ if((e.key==="Enter"||e.key===" ")&&el.classList.contains("flipped")){e.preventDefault();showCard(i);} });
+  el.innerHTML=`<div class="mover"><div class="inner"><div class="face back"><div class="clip">${ART.back()}</div></div><div class="face front"><div class="clip"><div class="rot">${ART.face(card)}</div></div></div></div></div>`;
+  el.addEventListener("click",()=>{ if(el.classList.contains("flipped")){ unlockSpeech(); showCard(i); } });
+  el.addEventListener("keydown",e=>{ if((e.key==="Enter"||e.key===" ")&&el.classList.contains("flipped")){e.preventDefault(); unlockSpeech(); showCard(i);} });
   return el;
 }
 
@@ -176,33 +331,59 @@ async function shuffleThenDeal(g){
   const sw=Math.min(g.cw*1.15,130), sh=sw*1.7;
   status.textContent="Shuffling the deck…";
   const pile=[];
-  for(let i=0;i<8;i++){ const s=document.createElement("div"); s.className="shuffle-card"; s.innerHTML=ART.back();
-    Object.assign(s.style,{width:sw+"px",height:sh+"px",left:(cx-sw/2)+"px",top:(cy-sh/2)+"px",zIndex:20+i,transform:`translateY(${-i*0.8}px)`});
-    table.appendChild(s); pile.push(s); }
+  for(let i=0;i<8;i++){
+    const s=document.createElement("div"); s.className="shuffle-card";
+    const backA=ART.back(), backB=ART.back();
+    s.innerHTML=`<div class="shuffle-spin"><div class="face back"><div class="clip">${backA}</div></div><div class="face front"><div class="clip">${backB}</div></div></div>`;
+    Object.assign(s.style,{width:sw+"px",height:sh+"px",left:(cx-sw/2)+"px",top:(cy-sh/2)+"px",zIndex:20+i,transform:`translate3d(0,${-i*1.1}px,0)`});
+    table.appendChild(s); pile.push(s);
+  }
   if(!reduceMotion && pile[0].animate){
-    const anims=pile.map((s,i)=>{const dir=i%2?1:-1, off=sw*0.62*dir;
-      return s.animate([{transform:`translate(0,${-i*0.8}px) rotate(0)`},{transform:`translate(${off}px,${-6-i}px) rotate(${dir*12}deg)`,offset:.35},
-        {transform:`translate(${off*0.3}px,${-14}px) rotate(${dir*4}deg)`,offset:.6},{transform:`translate(0,${-i*0.8}px) rotate(0)`}],
-        {duration:620,delay:i*45,iterations:3,easing:"ease-in-out"});});
-    await Promise.all(anims.map(a=>a.finished.catch(()=>{})));
+    const anims=pile.map((s,i)=>{
+      const dir=i%2?1:-1, off=sw*0.58*dir, spin=s.querySelector(".shuffle-spin");
+      const lift=s.animate([
+        {transform:`translate3d(0,${-i*1.1}px,0) rotateZ(0deg)`},
+        {transform:`translate3d(${off}px,${-22-i}px,42px) rotateZ(${dir*11}deg)`, offset:.42},
+        {transform:`translate3d(${off*0.22}px,${-8}px,14px) rotateZ(${dir*3}deg)`, offset:.72},
+        {transform:`translate3d(0,${-i*1.1}px,0) rotateZ(0deg)`}
+      ], {duration:820, delay:i*36, iterations:2, easing:"ease-in-out"});
+      const flip=spin.animate([
+        {transform:"rotateY(0deg)"},
+        {transform:`rotateY(${dir*180}deg)`, offset:.5},
+        {transform:"rotateY(360deg)"}
+      ], {duration:820, delay:i*36, iterations:2, easing:"ease-in-out"});
+      return Promise.all([lift.finished.catch(()=>{}), flip.finished.catch(()=>{})]);
+    });
+    await Promise.all(anims);
   } else await wait(200);
   status.textContent="The cards are speaking…";
   const s=SPREADS[current.spread];
   for(let i=0;i<cardEls.length;i++){
-    const el=cardEls[i], p=g.pts[i];
+    const el=cardEls[i], p=g.pts[i], mover=el.querySelector(".mover");
     const top=pile[pile.length-1-(i%pile.length)];
     if(i>=cardEls.length-pile.length && top) top.style.opacity="0";
-    const dx=cx-p.x, dy=cy-p.y, rot=p.rot?`rotate(${p.rot}deg)`:"rotate(0deg)";
+    const dx=cx-p.x, dy=cy-p.y, z=p.rot||0, sc=Math.min(sw/g.cw, 1.25);
+    const rest=z?`rotate(${z}deg)`:"";
     el.style.visibility="visible"; el._animating=true; el.style.zIndex=30+i;
-    if(!reduceMotion && el.animate){
-      const a=el.animate([{transform:`translate(${dx}px,${dy}px) rotate(-8deg) scale(${sw/g.cw})`},{transform:`translate(0,0) ${rot} scale(1)`}],
-        {duration:560,easing:"cubic-bezier(.2,.8,.25,1)"});
-      el.style.transform=p.rot?`rotate(${p.rot}deg)`:"";
-      await wait(240);
-      a.finished.then(()=>{el._animating=false; el.style.zIndex=s.pos[i].cross?5:2; setTimeout(()=>{el.classList.add("flipped"); labelEls[i]&&labelEls[i].classList.add("show");},60);}).catch(()=>{el._animating=false;});
-    } else { el._animating=false; el.style.transform=p.rot?`rotate(${p.rot}deg)`:""; el.classList.add("flipped"); labelEls[i]&&labelEls[i].classList.add("show"); el.style.zIndex=s.pos[i].cross?5:2; }
+    if(!reduceMotion && mover&&mover.animate){
+      mover.style.transform=rest;
+      const a=mover.animate([
+        {transform:`translate3d(${dx}px,${dy+12}px,0px) rotateX(0deg) rotateY(-20deg) rotateZ(${z-7}deg) scale(${sc})`, offset:0},
+        {transform:`translate3d(${dx*0.58}px,${dy*0.4-36}px,86px) rotateX(-14deg) rotateY(18deg) rotateZ(${z*0.35}deg) scale(${(sc*0.97).toFixed(3)})`, offset:.4},
+        {transform:`translate3d(0px,-12px,26px) rotateX(6deg) rotateY(0deg) rotateZ(${z}deg) scale(1.03)`, offset:.76},
+        {transform:`translate3d(0px,0px,0px) rotateX(0deg) rotateY(0deg) rotateZ(${z}deg) scale(1)`, offset:1}
+      ], {duration:780, easing:"cubic-bezier(.2,.72,.2,1)"});
+      await wait(230);
+      a.finished.then(()=>{
+        el._animating=false; mover.style.transform=rest; el.style.zIndex=s.pos[i].cross?5:2;
+        setTimeout(()=>{el.classList.add("flipped"); if(labelEls[i]) labelEls[i].classList.add("show"); speakText(cardSpeechText(current.cards[i]), false);},70);
+      }).catch(()=>{el._animating=false;});
+    } else {
+      el._animating=false; if(mover) mover.style.transform=rest; el.classList.add("flipped");
+      if(labelEls[i]) labelEls[i].classList.add("show"); el.style.zIndex=s.pos[i].cross?5:2;
+    }
   }
-  await wait(reduceMotion?50:1100);
+  await wait(reduceMotion?50:1200);
   pile.forEach(p=>p.remove());
   status.textContent="Tap a card to read its meaning";
   toggleActions(true);
@@ -260,6 +441,7 @@ function showCard(i){
   $("#panelContent").innerHTML=cardPanelHTML(current.cards[i],i)+
     `<div class="row-btns"><button class="btn ghost" data-nav="-1">&#8592; Prev</button><button class="btn ghost" data-nav="1">Next &#8594;</button></div>`;
   openSheet();
+  speakText(cardSpeechText(current.cards[i]), true);
 }
 function elementRelation(a,b){
   if(a===b) return `share the element of ${a}, a natural harmony`;
@@ -314,6 +496,7 @@ function autoSave(){
   if(i>=0) list[i]=entry; else list.unshift(entry);
   if(list.length>500) list.length=500;
   if(saveJournal(list)){ current.saved=true; $("#savedFlag").textContent="· saved"; }
+  rememberReading(current);
 }
 let noteTimer;
 function onNotes(){ if(!current) return; current.notes=$("#notes").value; $("#savedFlag").textContent="· saving…"; clearTimeout(noteTimer); noteTimer=setTimeout(autoSave,500); }
@@ -326,7 +509,7 @@ function renderJournal(){
     <div class="j-title">${esc(s.name)}</div><div class="j-q">${esc(e.question||"No question asked")}${e.notes?" · 📝":""}</div></div>
     <button class="j-del" data-del="${esc(e.id)}" aria-label="Delete reading">&#128465;</button></div>`;}).join("");
 }
-function openEntry(id){ const e=loadJournal().find(x=>x.id===id); if(!e) return; current={...e,saved:true}; go("#reading"); setupReading(false); }
+function openEntry(id){ const e=loadJournal().find(x=>x.id===id); if(!e) return; current={...e,saved:true}; if(prefs.music!==false) Ambient.play(); rememberReading(current); go("#reading"); setupReading(false); }
 function deleteEntry(id){ if(!confirm("Delete this reading from your journal?")) return; saveJournal(loadJournal().filter(e=>e.id!==id)); renderJournal(); toast("Reading deleted"); }
 function exportJournal(){
   const blob=new Blob([JSON.stringify(loadJournal(),null,2)],{type:"application/json"});
@@ -375,8 +558,184 @@ function starfield(){
 }
 
 /* ---------- Wire up ---------- */
+/* ---------- Selene, the guide ---------- */
+/* Perchance's text API is a Cloudflare challenge with no CORS header and
+   X-Frame-Options: SAMEORIGIN, so GitHub Pages cannot fetch or frame it.
+   Pollinations' anonymous text route currently rejects its model alias
+   (openai/gpt-6-luna:classic) with HTTP 400. Selene answers from the deck
+   on this device instead, using the seeker's saved local memory. */
+const THEMES=[
+  ["love",/love|relationship|partner|romance|crush|heartbreak|marriage|dating|boyfriend|girlfriend/,["m6","c1","c0"]],
+  ["work",/career|\bjob\b|\bwork\b|business|promotion|\bboss\b|interview|colleague/,["p2","p7","m1"]],
+  ["money",/money|finance|wealth|debt|income|salary|\brent\b|afford|\bbills?\b/,["p0","p9","p8"]],
+  ["a choice",/choice|decide|decision|should i|which path|crossroad/,["w1","m6","c6"]],
+  ["timing",/\bwhen\b|how long|timing|how soon|\bsoon\b/,["m10","w7","m9"]],
+  ["well-being",/health|well-?being|anxiety|stress|\bsick\b|illness|\bbody\b|sleep/,["m14","m17","w8"]],
+  ["spiritual growth",/spirit|soul|purpose|meaning of|awaken|meditat/,["m2","m17","m9"]]
+];
+const NAME_STOP=new Set("feeling wondering asking curious worried confused trying looking hoping scared happy sad ready not so just really going thinking here back stuck lost afraid the tired fine okay ok good bad sure done waiting searching about still already very too also stressed anxious lonely excited nervous".split(" "));
+function detectTheme(q){
+  const s=String(q||"").toLowerCase();
+  for(const t of THEMES) if(t[1].test(s)) return {name:t[0], ids:t[2]};
+  return {name:"the path in front of you", ids:["m17","m0","m18"]};
+}
+function hashStr(str){let h=0; for(let i=0;i<str.length;i++) h=(h*33+str.charCodeAt(i))|0; return h;}
+function pickThemedId(question, theme){
+  const words=String(question||"").toLowerCase().split(/[^a-z]+/).filter(w=>w.length>4);
+  let best=null, score=0;
+  for(const c of deck){
+    const hay=(c.keywords.join(" ")+" "+c.name).toLowerCase();
+    let s=0; for(const w of words) if(hay.includes(w)) s++;
+    if(s>score){score=s; best=c;}
+  }
+  if(best&&score>=2) return best.id;
+  const ids=theme.ids.filter(id=>byId[id]);
+  return ids[Math.abs(hashStr(question))%ids.length];
+}
+function readingOpen(){
+  const view=$("#viewReading");
+  return !!(current&&current.cards&&current.cards.length&&view&&view.classList.contains("active")&&SPREADS[current.spread]);
+}
+function focusCard(question){
+  const theme=detectTheme(question);
+  if(readingOpen()){
+    const spread=SPREADS[current.spread];
+    const pool=current.cards.map((c,i)=>({id:c.id, rev:!!c.rev, i, flipped:!!(cardEls[i]&&cardEls[i].classList.contains("flipped"))}));
+    const revealed=pool.filter(c=>c.flipped);
+    const use=revealed.length?revealed:pool;
+    const words=String(question).toLowerCase().split(/[^a-z]+/).filter(w=>w.length>3);
+    const keyPos=current.spread==="celtic"?9:current.spread==="love"?5:use[use.length-1].i;
+    let best=use[use.length-1], score=-1;
+    for(const c of use){
+      const card=byId[c.id];
+      const hay=(card.keywords.join(" ")+" "+card.name).toLowerCase();
+      let s=0; for(const w of words) if(hay.includes(w)) s++;
+      if(c.i===keyPos) s+=0.25;
+      if(s>score){score=s; best=c;}
+    }
+    return {id:best.id, rev:best.rev, pos:spread.pos[best.i].name, fromReading:true};
+  }
+  return {id:pickThemedId(question, theme), rev:!!(prefs.reversals&&rand(2)===1), pos:"", fromReading:false};
+}
+function titleName(s){return s.split(/\s+/).map(w=>w.charAt(0).toUpperCase()+w.slice(1).toLowerCase()).join(" ");}
+function captureName(text){
+  let m=String(text).match(/\bmy name is\s+([A-Za-z][A-Za-z'’-]{1,24}(?:\s+[A-Za-z][A-Za-z'’-]{1,24})?)/i);
+  if(!m) m=String(text).match(/\bcall me\s+([A-Za-z][A-Za-z'’-]{1,24})\b/i);
+  if(!m) m=String(text).match(/\b(?:i am|i'm|im)\s+([A-Za-z][A-Za-z'’-]{1,24})\b/i);
+  if(!m) return;
+  const raw=m[1].trim();
+  const first=raw.split(/\s+/)[0].toLowerCase();
+  if(NAME_STOP.has(first)||first.length<2) return;
+  memory.name=titleName(raw);
+  const input=$("#seekerName"); if(input) input.value=memory.name;
+}
+function renderMemoryLine(){
+  const el=$("#guideMemory"); if(!el) return;
+  const bits=[];
+  if(memory.name) bits.push("Selene knows you as "+memory.name);
+  if(memory.questions.length) bits.push(memory.questions.length+" recent question"+(memory.questions.length>1?"s":""));
+  if(memory.readings.length) bits.push(memory.readings.length+" reading"+(memory.readings.length>1?"s":"")+" remembered");
+  el.textContent=bits.length?bits.join(" · "):"Nothing remembered on this device yet.";
+}
+function rememberReading(reading){
+  if(!reading||!SPREADS[reading.spread]) return;
+  const s=SPREADS[reading.spread];
+  const idxs=reading.spread==="celtic"?[0,1,9]:reading.spread==="love"?[0,1,5]:reading.cards.map((_,i)=>i);
+  const cards=idxs.filter(i=>reading.cards[i]).map(i=>{
+    const c=reading.cards[i];
+    return {pos:s.pos[i].name, name:byId[c.id].name, rev:!!c.rev};
+  });
+  memory.readings=[{id:reading.id, spread:s.name, date:reading.date, cards}].concat(memory.readings.filter(r=>r.id!==reading.id)).slice(0,5);
+  saveMemory(); renderMemoryLine();
+}
+function localGuide(question, focus){
+  const card=byId[focus.id];
+  const meaning=firstSentence(focus.rev?card.reversed:card.upright);
+  const who=memory.name?memory.name+", ":"";
+  const theme=detectTheme(question).name;
+  const orient=focus.rev?"reversed":"upright";
+  const where=focus.fromReading?"already open in the "+focus.pos+" position":"set beside your question";
+  const past=memory.readings.find(r=>!current||r.id!==current.id);
+  const first=past?`${who}I hear a question of ${theme}, and your ${past.spread} reading is still in the air.`:`${who}I hear a question of ${theme}.`;
+  return `${first} ${card.name}, ${orient}, is ${where}: ${meaning} Let that be the light you walk with for now.`;
+}
+function guideAnswer(question, focus){
+  return {text:localGuide(question, focus), via:"cards"};
+}
+function showGuideReply(text, focus, via){
+  const card=byId[focus.id];
+  const el=$("#guideReply");
+  el.hidden=false;
+  el.dataset.via=via;
+  const label=via==="cards"?"From the cards kept on this device":"Selene";
+  el.innerHTML=`<div class="g-card${focus.rev?" rev":""}">${ART.face(card)}</div><div><div class="p-pos">${esc(label)} · ${esc(card.name)}${focus.rev?" reversed":""}${focus.pos?" · "+esc(focus.pos):""}</div><p class="p-meaning">${esc(text)}</p></div>`;
+  $("#guideNote").textContent="";
+}
+let guideBusy=false, micRec=null;
+async function submitGuide(raw){
+  const question=String(raw||"").trim();
+  if(!question||guideBusy) return;
+  unlockSpeech();
+  captureName(question);
+  memory.questions=[{q:question.slice(0,300), t:new Date().toISOString()}].concat(memory.questions).slice(0,8);
+  saveMemory(); renderMemoryLine();
+  const focus=focusCard(question);
+  guideBusy=true;
+  const ask=$("#btnAsk"); if(ask) ask.disabled=true;
+  $("#guideNote").textContent="Selene is listening…";
+  let result;
+  try{result=await guideAnswer(question, focus);}
+  catch(e){result={text:localGuide(question, focus), via:"cards"};}
+  guideBusy=false;
+  if(ask) ask.disabled=false;
+  const box=$("#guideInput"); if(box) box.value="";
+  showGuideReply(result.text, focus, result.via);
+  speakText(result.text, true);
+}
+function startMic(){
+  const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!SR){toast("This browser has no voice input. Type your question instead."); const box=$("#guideInput"); if(box) box.focus(); return;}
+  try{
+    if(!micRec){
+      micRec=new SR();
+      micRec.lang="en-US"; micRec.interimResults=false; micRec.maxAlternatives=1;
+      micRec.onresult=ev=>{
+        const said=ev.results&&ev.results[0]&&ev.results[0][0]&&ev.results[0][0].transcript;
+        if(!said) return;
+        const box=$("#guideInput"); if(box) box.value=said;
+        submitGuide(said);
+      };
+      micRec.onerror=ev=>{
+        const code=ev&&ev.error;
+        $("#btnMic").classList.remove("listening");
+        if(code==="aborted") return;
+        toast(code==="no-speech"?"I didn't catch that. Type your question instead.":"Voice input isn't available right now. Type your question instead.");
+      };
+      micRec.onend=()=>{$("#btnMic").classList.remove("listening");};
+    }
+    unlockSpeech();
+    $("#btnMic").classList.add("listening");
+    micRec.start();
+  }catch(e){
+    $("#btnMic").classList.remove("listening");
+    toast("Voice input isn't available. Type your question instead.");
+  }
+}
+function forgetMe(){
+  memory=emptyMemory();
+  try{localStorage.removeItem(MEM_KEY);}catch(e){}
+  const name=$("#seekerName"); if(name) name.value="";
+  const reply=$("#guideReply"); if(reply){reply.hidden=true; reply.innerHTML="";}
+  $("#guideNote").textContent="Forgotten. Your name, questions, and readings were cleared from this device.";
+  renderMemoryLine();
+  stopSpeech();
+}
+
 function init(){
   renderHome(); starfield();
+  updateMusicButton(); updateVoiceButton(); initVoices();
+  if($("#seekerName")) $("#seekerName").value=memory.name||"";
+  renderMemoryLine();
   $("#spreadGrid").addEventListener("click",e=>{const b=e.target.closest(".spread"); if(!b) return; prefs.spread=b.dataset.k; savePrefs(prefs);
     document.querySelectorAll(".spread").forEach(x=>x.classList.toggle("sel",x===b));});
   $("#revToggle").addEventListener("change",e=>{prefs.reversals=e.target.checked; savePrefs(prefs);});
@@ -384,7 +743,25 @@ function init(){
   $("#btnNew").addEventListener("click",()=>{ if(dealing) return; $("#question").value=""; go("#home"); });
   $("#btnSummary").addEventListener("click",showSummary);
   $("#panelClose").addEventListener("click",closeSheet);
-  $("#panelContent").addEventListener("click",e=>{const b=e.target.closest("[data-nav]"); if(!b||!current) return; const n=current.cards.length; showCard((activeIdx+Number(b.dataset.nav)+n)%n);});
+  $("#panelContent").addEventListener("click",e=>{const b=e.target.closest("[data-nav]"); if(!b||!current) return; const n=current.cards.length; unlockSpeech(); showCard((activeIdx+Number(b.dataset.nav)+n)%n);});
+  $("#btnMusic").addEventListener("click",()=>{
+    prefs.music=prefs.music===false;
+    savePrefs(prefs);
+    if(prefs.music&&$("#viewReading").classList.contains("active")) Ambient.play();
+    else Ambient.stop();
+    updateMusicButton();
+  });
+  $("#btnVoice").addEventListener("click",()=>{
+    prefs.voice=prefs.voice===false;
+    savePrefs(prefs);
+    if(prefs.voice===false) stopSpeech();
+    else unlockSpeech();
+    updateVoiceButton();
+  });
+  $("#guideForm").addEventListener("submit",e=>{e.preventDefault(); submitGuide($("#guideInput").value);});
+  $("#btnMic").addEventListener("click",startMic);
+  $("#btnForget").addEventListener("click",forgetMe);
+  $("#seekerName").addEventListener("change",()=>{memory.name=$("#seekerName").value.trim().slice(0,40); saveMemory(); renderMemoryLine();});
   $("#notes").addEventListener("input",onNotes);
   $("#btnHome").addEventListener("click",()=>go("#home")); $("#brand").addEventListener("click",()=>go("#home"));
   $("#btnJournal").addEventListener("click",()=>go("#journal")); $("#btnJournalTop").addEventListener("click",()=>go("#journal"));
