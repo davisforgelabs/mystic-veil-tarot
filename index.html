@@ -29,7 +29,11 @@
 <header class="topbar">
   <button class="icon-btn" id="btnHome" aria-label="Home">&#9790;</button>
   <h1 class="brand" id="brand">Mystic Veil <span>Tarot</span></h1>
-  <button class="icon-btn" id="btnJournalTop" aria-label="Journal">&#128214;</button>
+  <div class="top-tools">
+    <button class="icon-btn tool" id="btnMusic" type="button" aria-pressed="true" aria-label="Ambient music on" title="Ambient music">&#9834;</button>
+    <button class="icon-btn tool" id="btnVoice" type="button" aria-pressed="true" aria-label="Reader voice on" title="Reader voice">&#128483;</button>
+    <button class="icon-btn" id="btnJournalTop" aria-label="Journal">&#128214;</button>
+  </div>
 </header>
 
 <main id="app">
@@ -55,6 +59,26 @@
       <button class="btn ghost" id="btnJournal">&#128214; Reading Journal</button>
       <button class="btn ghost" id="btnDeck">&#127183; Explore the Deck</button>
     </div>
+    <section class="guide" id="guide" aria-label="Ask Selene">
+      <div class="guide-top">
+        <div>
+          <h2 class="guide-title">Ask Selene</h2>
+          <p class="muted small">A calm guide, before or during a reading.</p>
+        </div>
+        <div class="guide-name">
+          <input id="seekerName" type="text" maxlength="40" placeholder="Your name" aria-label="Your name" autocomplete="nickname">
+          <button type="button" class="btn ghost slim" id="btnForget">Forget me</button>
+        </div>
+      </div>
+      <p class="muted small" id="guideMemory"></p>
+      <div id="guideReply" class="guide-reply" hidden></div>
+      <p class="guide-note muted small" id="guideNote" aria-live="polite"></p>
+      <form id="guideForm" class="guide-form">
+        <input id="guideInput" type="text" maxlength="300" placeholder="Ask Selene…" aria-label="Question for Selene" autocomplete="off">
+        <button type="button" class="icon-btn" id="btnMic" aria-label="Speak your question" title="Speak your question">&#127908;</button>
+        <button type="submit" class="btn primary slim" id="btnAsk">Ask</button>
+      </form>
+    </section>
   </section>
 
   <!-- READING -->
